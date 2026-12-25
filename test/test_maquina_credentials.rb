@@ -18,6 +18,32 @@ class TestMaquinaCredentials < Minitest::Test
     @original_visual = ENV["VISUAL"]
     @tmpdir = Dir.mktmpdir
     @credentials_path = File.join(@tmpdir, "credentials.yml.enc")
+    @original_home = ENV["HOME"]
+    @original_shell = ENV["SHELL"]
+    @original_zdotdir = ENV["ZDOTDIR"]
+    @home = File.join(@tmpdir, "home")
+    FileUtils.mkdir_p(@home)
+    ENV["HOME"] = @home
+    ENV["SHELL"] = "/bin/zsh"
+    ENV["ZDOTDIR"] = nil
+    ENV["MAQUINA_CREDENTIALS_FILE"] = nil
+    on_macos(true)
+    @keychain = nil
+    test = self
+    redefine_without_warning(Maquina::Credentials::Keychain, :lookup) { test.keychain_lookup }
+    redefine_without_warning(Maquina::Credentials::Keychain, :store) { |key| test.keychain_store(key) }
+  end
+
+  # nil: no keychain. {}: an empty one. {key: "..."}: has a key.
+  def keychain_lookup
+    return [:unavailable, nil] unless @keychain
+
+    @keychain[:key] ? [:found, @keychain[:key]] : [:missing, nil]
+  end
+
+  def keychain_store(key)
+    @keychain[:key] = key
+    true
   end
 
   def teardown
@@ -25,6 +51,9 @@ class TestMaquinaCredentials < Minitest::Test
     ENV["MAQUINA_CREDENTIALS_FILE"] = @original_credentials_file
     ENV["EDITOR"] = @original_editor
     ENV["VISUAL"] = @original_visual
+    ENV["HOME"] = @original_home
+    ENV["SHELL"] = @original_shell
+    ENV["ZDOTDIR"] = @original_zdotdir
     FileUtils.remove_entry(@tmpdir) if @tmpdir && File.exist?(@tmpdir)
   end
 
@@ -229,6 +258,37 @@ class TestMaquinaCredentials < Minitest::Test
     assert_equal "cli-secret\n", stdout.string
   end
 
+  def test_cli_read_fails_for_missing_key
+    write_credentials("database" => {"password" => "x"})
+
+    ["nope", "database.nope", "database.password.nope"].each do |key|
+      stdout = StringIO.new
+      stderr = StringIO.new
+
+      assert_equal 1, run_cli(["--file", @credentials_path, "read", key], stdout: stdout, stderr: stderr)
+      assert_empty stdout.string
+      assert_equal "No value for #{key}\n", stderr.string
+    end
+  end
+
+  def test_cli_read_succeeds_for_empty_and_false_values
+    write_credentials("blank" => "", "null" => nil, "off" => false)
+
+    {"blank" => "\n", "null" => "\n", "off" => "false\n"}.each do |key, expected|
+      stdout = StringIO.new
+      assert_equal 0, run_cli(["--file", @credentials_path, "read", key], stdout: stdout)
+      assert_equal expected, stdout.string
+    end
+  end
+
+  def test_fetch_raises_for_missing_key_and_read_does_not
+    write_credentials("a" => "1")
+
+    assert_equal "1", credentials.fetch("a")
+    assert_raises(Maquina::Credentials::KeyMissing) { credentials.fetch("b") }
+    assert_equal "", credentials.read("b")
+  end
+
   def test_cli_uses_env_credentials_file
     ENV["MAQUINA_MASTER_KEY"] = MASTER_KEY
     ENV["MAQUINA_CREDENTIALS_FILE"] = @credentials_path
@@ -420,7 +480,320 @@ class TestMaquinaCredentials < Minitest::Test
     refute_match(/ENV/i, stdout.string)
   end
 
+  def test_setup_saves_key_to_profile_and_creates_user_file
+    File.write(profile, "export A=1")
+    status, stderr = run_setup("y\ny\n1\n")
+
+    assert_equal 0, status
+    key = File.read(profile)[/\Aexport A=1\nexport MAQUINA_MASTER_KEY=(\h{64})\n\z/, 1]
+    assert key
+    refute_includes stderr, key
+    assert_equal "600", mode(user_path)
+    assert_equal "700", mode(File.dirname(user_path))
+
+    ENV["MAQUINA_MASTER_KEY"] = key
+    assert_equal({}, Maquina::Credentials.read_all(credentials_path: user_path))
+  end
+
+  def test_setup_prints_key_when_profile_is_declined
+    status, stderr = run_setup("y\nn\n2\n")
+
+    assert_equal 0, status
+    refute_path_exists profile
+    assert_match(/export MAQUINA_MASTER_KEY=\h{64}/, stderr)
+    assert_path_exists File.join(@tmpdir, "credentials.yml.enc")
+    refute_path_exists user_path
+  end
+
+  def test_setup_declined_or_eof_changes_nothing
+    ["n\n", ""].each do |answers|
+      assert_equal 1, run_setup(answers).first
+      refute_path_exists profile
+      refute_path_exists user_path
+    end
+  end
+
+  def test_setup_never_creates_a_key_for_an_existing_file
+    write_credentials("api_key" => "secret")
+    before = File.binread(@credentials_path)
+    status, stderr = run_setup("y\ny\n1\n")
+
+    assert_equal 1, status
+    assert_match(/only opens with the key/, stderr)
+    assert_equal before, File.binread(@credentials_path)
+    refute_path_exists profile
+  end
+
+  def test_setup_does_not_add_a_second_key_to_profile
+    File.write(profile, "export MAQUINA_MASTER_KEY=old\n")
+    status, stderr = run_setup("y\ny\n1\n")
+
+    assert_equal 1, status
+    assert_match(/source ~\/\.zprofile/, stderr)
+    assert_equal "export MAQUINA_MASTER_KEY=old\n", File.read(profile)
+  end
+
+  def test_setup_on_linux_uses_the_file_new_terminals_read
+    on_macos(false)
+
+    {"bash" => ".bashrc", "zsh" => ".zshrc"}.each do |shell, name|
+      ENV["SHELL"] = "/usr/bin/#{shell}"
+      path = File.join(@home, name)
+      assert_equal 0, run_setup("y\ny\n1\n").first
+      assert_match(/^export MAQUINA_MASTER_KEY=\h{64}$/, File.read(path))
+      FileUtils.rm([path, user_path])
+    end
+  end
+
+  def test_setup_finds_a_key_saved_in_another_profile
+    on_macos(false)
+    ENV["SHELL"] = "/usr/bin/bash"
+    File.write(File.join(@home, ".bash_profile"), "export MAQUINA_MASTER_KEY=old\n")
+    status, stderr = run_setup("y\ny\n1\n")
+
+    assert_equal 1, status
+    assert_match(/source ~\/\.bash_profile/, stderr)
+    refute_path_exists File.join(@home, ".bashrc")
+  end
+
+  def test_master_key_comes_from_env_then_keychain
+    write_credentials("a" => "1")
+    ENV.delete("MAQUINA_MASTER_KEY")
+    @keychain = {key: MASTER_KEY}
+    assert_equal "1", credentials.read("a")
+
+    ENV["MAQUINA_MASTER_KEY"] = OTHER_MASTER_KEY
+    assert_raises(Maquina::Credentials::DecryptionFailed) { credentials.read("a") }
+  end
+
+  def test_setup_saves_new_key_in_keychain_and_not_in_profile
+    @keychain = {}
+    status, stderr = run_setup("y\ny\n1\n")
+
+    assert_equal 0, status
+    assert_match(/\A\h{64}\z/, @keychain[:key])
+    refute_includes stderr, @keychain[:key]
+    refute_path_exists profile
+  end
+
+  def test_setup_asks_about_keychain_once_when_declined
+    @keychain = {}
+    status, stderr = run_setup("y\nn\ny\n1\n")
+
+    assert_equal 0, status
+    assert_empty @keychain
+    assert_equal 1, stderr.scan("Save the key in the").size
+    assert_path_exists profile
+  end
+
+  def test_setup_offers_to_copy_an_exported_key_to_keychain
+    write_credentials("a" => "1")
+    File.write(profile, "export MAQUINA_MASTER_KEY=#{MASTER_KEY}\n")
+    @keychain = {}
+    stderr = TTY.new
+
+    assert_equal 0, run_cli(["--file", @credentials_path, "setup"], stdin: TTY.new("y\n"), stdout: TTY.new, stderr: stderr)
+    assert_equal MASTER_KEY, @keychain[:key]
+    assert_match(/~\/\.zprofile still has the key/, stderr.string)
+  end
+
+  def test_values_are_kept_as_typed
+    ENV["MAQUINA_MASTER_KEY"] = MASTER_KEY
+    typed = {"pin" => "0123", "version" => "1.10", "flag" => "yes", "expires" => "2026-01-31", "at" => "2026-01-31 10:00:00", "big" => "1_000", "sym" => ":prod", "on" => "true"}
+    yaml = typed.map { |key, value| "#{key}: #{value}\n" }.join
+
+    # A second write merges with what the first one stored.
+    2.times { assert_equal 0, run_cli(["--file", @credentials_path, "write"], stdin: StringIO.new(yaml)) }
+    assert_equal typed, Maquina::Credentials.read_all(credentials_path: @credentials_path)
+  end
+
+  def test_multiline_and_special_values_survive
+    ENV["MAQUINA_MASTER_KEY"] = MASTER_KEY
+    yaml = "key: |\n  line \"1\"\n  línea \\n 2\nempty:\nnothing: ~\nquoted: 'null'\nlist: [01, a]\n"
+
+    assert_equal 0, run_cli(["--file", @credentials_path, "write"], stdin: StringIO.new(yaml))
+    expected = {"key" => "line \"1\"\nlínea \\n 2\n", "empty" => nil, "nothing" => nil, "quoted" => "null", "list" => ["01", "a"]}
+    assert_equal expected, Maquina::Credentials.read_all(credentials_path: @credentials_path)
+  end
+
+  def test_edit_with_aliases_reports_error_and_leaves_file_unchanged
+    write_credentials("a" => "1")
+    stderr = StringIO.new
+    editor = ->(path) { File.write(path, "a: &x 1\nb: *x\n") }
+
+    assert_equal 1, run_cli(["--file", @credentials_path, "edit"], editor: editor, stderr: stderr)
+    assert_match(/no changes saved/, stderr.string)
+    assert_equal "1", credentials.read("a")
+  end
+
+  def test_rotate_reencrypts_every_file_and_updates_saved_keys
+    other = File.join(@tmpdir, "other.yml.enc")
+    link = File.join(@tmpdir, "link.yml.enc")
+    write_credentials("a" => "1")
+    Maquina::Credentials.write({b: "2"}, credentials_path: other)
+    File.symlink(other, link)
+    File.write(profile, "# keep\nexport MAQUINA_MASTER_KEY=\"#{MASTER_KEY}\"\nexport B=1\n", perm: 0o640)
+    @keychain = {key: MASTER_KEY}
+
+    status, stderr = run_rotate([@credentials_path, link], "y\ny\n")
+    new_key = stderr[/^  (\h{64})$/, 1]
+
+    assert_equal 0, status
+    assert_equal new_key, @keychain[:key]
+    assert_equal "# keep\nexport MAQUINA_MASTER_KEY=\"#{new_key}\"\nexport B=1\n", File.read(profile)
+    assert_equal "640", mode(profile)
+    assert File.symlink?(link)
+    assert_raises(Maquina::Credentials::DecryptionFailed) { credentials.read("a") }
+
+    ENV["MAQUINA_MASTER_KEY"] = new_key
+    assert_equal "1", credentials.read("a")
+    assert_equal "2", Maquina::Credentials.new(credentials_path: other).read("b")
+    assert_empty Dir.glob("#{@tmpdir}/*.rotate.*")
+  end
+
+  def test_rotate_changes_nothing_when_declined
+    write_credentials("a" => "1")
+    before = File.binread(@credentials_path)
+
+    ["\n", "n\n", ""].each { |answer| assert_equal 1, run_rotate([@credentials_path], answer).first }
+    assert_equal before, File.binread(@credentials_path)
+  end
+
+  def test_rotate_changes_nothing_when_one_file_has_another_key
+    other = File.join(@tmpdir, "other.yml.enc")
+    ENV["MAQUINA_MASTER_KEY"] = OTHER_MASTER_KEY
+    Maquina::Credentials.write({b: "2"}, credentials_path: other)
+    write_credentials("a" => "1")
+    status, stderr = run_rotate([@credentials_path, other], "y\n")
+
+    assert_equal 1, status
+    assert_match(/does not open .*other/, stderr)
+    assert_equal "1", credentials.read("a")
+  end
+
+  def test_rotate_requires_a_terminal
+    write_credentials("a" => "1")
+
+    assert_equal 1, run_cli(["rotate", @credentials_path])
+    assert_equal "1", credentials.read("a")
+  end
+
+  def test_setup_requires_a_terminal
+    ENV.delete("MAQUINA_MASTER_KEY")
+    assert_equal 1, run_cli(["setup"])
+  end
+
+  def test_edit_runs_setup_then_opens_editor
+    ENV.delete("MAQUINA_MASTER_KEY")
+    editor = ->(path) { File.write(path, "api_key: fresh\n") }
+
+    Dir.chdir(@tmpdir) do
+      assert_equal 0, run_cli(["edit"], stdin: TTY.new("y\ny\n1\n"), stdout: TTY.new, stderr: TTY.new, editor: editor)
+      assert_equal "fresh", Maquina::Credentials.new.read("api_key")
+    end
+  end
+
+  def test_read_does_not_prompt_when_stdout_is_captured
+    ENV.delete("MAQUINA_MASTER_KEY")
+    stderr = TTY.new
+
+    Dir.chdir(@tmpdir) do
+      assert_equal 1, run_cli(["read", "x"], stdin: TTY.new("y\n"), stdout: StringIO.new, stderr: stderr)
+    end
+    refute_match(/Create a new master key/, stderr.string)
+    assert_match(/Credentials file not found/, stderr.string)
+  end
+
+  def test_local_file_wins_over_user_file
+    ENV["MAQUINA_MASTER_KEY"] = MASTER_KEY
+    Maquina::Credentials.write({a: "user"}, credentials_path: user_path)
+
+    Dir.chdir(@tmpdir) do
+      assert_equal "user", Maquina::Credentials.new.read("a")
+      write_credentials("a" => "local")
+      assert_equal "local", Maquina::Credentials.new.read("a")
+    end
+  end
+
+  def test_symbol_values_are_stored_as_strings
+    write_credentials(mode: :prod)
+
+    assert_equal "prod", credentials.read("mode")
+  end
+
+  def test_unsupported_value_raises_and_leaves_file_unchanged
+    write_credentials("a" => "1")
+
+    assert_raises(ArgumentError) { write_credentials("at" => Object.new) }
+    assert_equal "1", credentials.read("a")
+  end
+
+  def test_trailing_newline_in_file_is_ignored
+    write_credentials("a" => "1")
+    File.write(@credentials_path, "\n", mode: "a")
+
+    assert_equal "1", credentials.read("a")
+  end
+
+  def test_edit_reopens_with_edits_after_invalid_yaml
+    write_credentials("a" => "1")
+    seen = []
+    editor = lambda do |path|
+      seen << File.read(path)
+      File.write(path, (seen.size == 1) ? "a: [\n" : "a: fixed\n")
+    end
+
+    assert_equal 0, run_cli(["--file", @credentials_path, "edit"], stdin: TTY.new("y\n"), stdout: TTY.new, stderr: TTY.new, editor: editor)
+    assert_equal "a: [\n", seen.last
+    assert_equal "fixed", credentials.read("a")
+  end
+
+  def test_edit_without_changes_does_not_rewrite_file
+    write_credentials("a" => "1")
+    before = File.binread(@credentials_path)
+
+    assert_equal 0, run_cli(["--file", @credentials_path, "edit"], editor: ->(_path) { true })
+    assert_equal before, File.binread(@credentials_path)
+  end
+
+  def test_file_errors_are_reported_without_a_stack_trace
+    ENV["MAQUINA_MASTER_KEY"] = MASTER_KEY
+    blocker = File.join(@tmpdir, "blocker")
+    File.write(blocker, "")
+    stderr = StringIO.new
+
+    assert_equal 1, run_cli(["--file", "#{blocker}/c.enc", "write"], stdin: StringIO.new("a: 1\n"), stderr: stderr)
+    refute_empty stderr.string
+  end
+
   private
+
+  class TTY < StringIO
+    def tty? = true
+  end
+
+  def on_macos(value)
+    redefine_without_warning(Maquina::Credentials, :macos?) { value }
+  end
+
+  def run_rotate(paths, answers)
+    stderr = TTY.new
+    status = run_cli(["rotate", *paths], stdin: TTY.new(answers), stdout: TTY.new, stderr: stderr)
+    [status, stderr.string]
+  end
+
+  def run_setup(answers)
+    ENV.delete("MAQUINA_MASTER_KEY")
+    stderr = TTY.new
+    status = Dir.chdir(@tmpdir) { run_cli(["setup"], stdin: TTY.new(answers), stdout: TTY.new, stderr: stderr) }
+    [status, stderr.string]
+  end
+
+  def profile = File.join(@home, ".zprofile")
+
+  def user_path = File.join(@home, ".config/maquina/credentials.yml.enc")
+
+  def mode(path) = (File.stat(path).mode & 0o777).to_s(8)
 
   def credentials
     Maquina::Credentials.new(credentials_path: @credentials_path)

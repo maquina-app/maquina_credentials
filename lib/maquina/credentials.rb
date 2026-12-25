@@ -4,11 +4,13 @@ require "fileutils"
 require "openssl"
 require "securerandom"
 require "yaml"
+require_relative "credentials/keychain"
 
 module Maquina
   class Credentials
     class MasterKeyMissing < StandardError; end
     class DecryptionFailed < StandardError; end
+    class KeyMissing < KeyError; end
 
     DEFAULT_CREDENTIALS_PATH = "credentials.yml.enc"
     ENV_KEY = "MAQUINA_MASTER_KEY"
@@ -18,17 +20,22 @@ module Maquina
     IV_LENGTH = 12
     AUTH_TAG_LENGTH = 16
     HKDF_INFO = "maquina-credentials-v1"
+    YAML_NULLS = ["", "~", "null", "Null", "NULL"].freeze
 
     def self.write(hash, credentials_path: nil)
       credentials_path = resolve_credentials_path(credentials_path)
-      payload = YAML.dump(deep_stringify(hash))
+      payload = dump(hash)
       encrypted = encrypt(payload, master_key)
-      tmp_path = "#{credentials_path}.tmp.#{Process.pid}"
 
       FileUtils.mkdir_p(File.dirname(credentials_path))
-      File.write(tmp_path, encrypted)
-      File.rename(tmp_path, credentials_path)
-      File.chmod(0o600, credentials_path)
+      atomic_write(credentials_path, encrypted, mode: 0o600)
+    end
+
+    def self.atomic_write(path, content, mode:)
+      tmp_path = "#{path}.tmp.#{Process.pid}"
+      File.binwrite(tmp_path, content, perm: 0o600)
+      File.rename(tmp_path, path)
+      File.chmod(mode, path)
     ensure
       File.delete(tmp_path) if tmp_path && File.exist?(tmp_path)
     end
@@ -44,13 +51,40 @@ module Maquina
       return {} unless File.exist?(credentials_path)
 
       decrypted = decrypt(File.read(credentials_path), master_key)
-      loaded = YAML.safe_load(decrypted, permitted_classes: [], symbolize_names: false)
+      loaded = parse_yaml(decrypted)
       raise DecryptionFailed unless loaded.is_a?(Hash)
 
       deep_stringify(loaded)
     rescue Psych::Exception
       raise DecryptionFailed
     end
+
+    # Loads YAML keeping every value as it was typed: 0123, 1.10, yes and
+    # 2026-01-31 stay text instead of becoming 83, 1.1, true and a Date. Nulls
+    # stay nil. Objects and aliases are refused, as with YAML.safe_load.
+    def self.parse_yaml(text)
+      stream = YAML.parse_stream(text)
+      stream.each do |node|
+        next unless node.is_a?(Psych::Nodes::Scalar) && node.plain && node.tag.nil?
+        next if YAML_NULLS.include?(node.value)
+
+        node.plain = false
+        node.quoted = true
+        node.style = Psych::Nodes::Scalar::DOUBLE_QUOTED
+      end
+      YAML.safe_load(stream.to_yaml, permitted_classes: [])
+    end
+
+    # Refuses values that read_all could not load back, so a write can never
+    # leave an unreadable file behind.
+    def self.dump(hash)
+      payload = YAML.dump(deep_stringify(hash))
+      parse_yaml(payload)
+      payload
+    rescue Psych::DisallowedClass => error
+      raise ArgumentError, "Unsupported credential value (#{error.message}); convert it to a string first"
+    end
+    private_class_method :dump
 
     def self.encrypt(payload, raw_key)
       cipher = OpenSSL::Cipher.new(CIPHER)
@@ -65,7 +99,7 @@ module Maquina
     end
 
     def self.decrypt(encrypted, raw_key)
-      decoded = strict_base64_decode(encrypted)
+      decoded = strict_base64_decode(encrypted.strip)
       raise DecryptionFailed if decoded.bytesize < IV_LENGTH + AUTH_TAG_LENGTH
 
       iv = decoded.byteslice(0, IV_LENGTH)
@@ -109,10 +143,19 @@ module Maquina
     end
 
     def self.master_key
-      key = ENV[ENV_KEY]
-      raise MasterKeyMissing if key.nil? || key.empty?
+      find_master_key || raise(MasterKeyMissing)
+    end
 
-      key
+    # The environment variable, then the system keychain; nil when neither has it.
+    def self.find_master_key
+      key = ENV[ENV_KEY]
+      return key unless key.nil? || key.empty?
+
+      Keychain.lookup.last
+    end
+
+    def self.macos?
+      RbConfig::CONFIG["host_os"].include?("darwin")
     end
 
     def self.resolve_credentials_path(credentials_path = nil)
@@ -121,7 +164,18 @@ module Maquina
       env_path = ENV[FILE_ENV_KEY]
       return env_path unless env_path.nil? || env_path.empty?
 
-      File.join(Dir.pwd, DEFAULT_CREDENTIALS_PATH)
+      local_path = File.join(Dir.pwd, DEFAULT_CREDENTIALS_PATH)
+      return local_path if File.exist?(local_path)
+
+      user_path = user_credentials_path
+      (user_path && File.exist?(user_path)) ? user_path : local_path
+    end
+
+    # nil when there is no home directory, as in some containers.
+    def self.user_credentials_path
+      File.join(Dir.home, ".config", "maquina", DEFAULT_CREDENTIALS_PATH)
+    rescue ArgumentError
+      nil
     end
 
     def self.deep_merge(base, override)
@@ -140,6 +194,8 @@ module Maquina
         obj.transform_keys(&:to_s).transform_values { |value| deep_stringify(value) }
       when Array
         obj.map { |value| deep_stringify(value) }
+      when Symbol
+        obj.to_s
       else
         obj
       end
@@ -152,15 +208,23 @@ module Maquina
     end
 
     def read(path)
-      return "" if path.nil? || path.empty?
+      fetch(path)
+    rescue KeyMissing
+      ""
+    end
+
+    # Like read, but raises KeyMissing when the path does not exist. A key that
+    # exists with an empty value still returns "".
+    def fetch(path)
+      raise KeyMissing, "No key given" if path.nil? || path.empty?
 
       value = path.split(".").reduce(credentials) do |current, key|
-        break unless current.is_a?(Hash)
+        raise KeyMissing, "No value for #{path}" unless current.is_a?(Hash) && current.key?(key)
 
         current[key]
       end
 
-      value.nil? ? "" : value.to_s
+      value.to_s
     end
 
     private
