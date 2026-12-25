@@ -1,6 +1,6 @@
 ## [Unreleased]
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-25
 
 - **Breaking:** `mcr read` exits with status 1 and prints nothing to stdout when
   the key or the credentials file does not exist. It used to print a blank line
