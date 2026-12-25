@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
+- Added `mcr run [GROUP] -- COMMAND`, which starts a command with the credentials
+  as environment variables and writes nothing to disk.
+- Added `mcr doctor`, which checks which file and key are used, that the key
+  opens the file, and that `mcr` works in this project's bundle.
+- Added `mcr set KEY`, which asks for one value without showing it, or reads it
+  from stdin.
+- Added `mcr list [GROUP]`, which prints key names without values.
+- Added `mcr delete KEY`, which removes a key or a group.
+- Comments and layout are kept by `mcr edit`, `mcr set`, `mcr delete` and
+  `mcr write`. When a layout makes that impossible, `mcr` says so.
+- Files saved by `mcr edit` keep unquoted values as typed. Every computer that
+  reads them needs 0.3.0 or later: 0.2.0 reads `0123` as 83 and fails on
+  unquoted dates.
+- **Breaking:** `mcr read` fails for a group instead of printing a Ruby hash, and
+  prints lists as YAML.
+- Decryption errors name the file and where the key came from.
+- `mcr edit` puts its temporary file in `XDG_RUNTIME_DIR` when there is one.
+
 ## [0.3.0] - 2026-12-25
 
 - **Breaking:** `mcr read` exits with status 1 and prints nothing to stdout when

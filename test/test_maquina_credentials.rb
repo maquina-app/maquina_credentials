@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "fileutils"
+require "open3"
 require "stringio"
 require "tmpdir"
 
@@ -678,6 +679,244 @@ class TestMaquinaCredentials < Minitest::Test
     assert_equal "1", credentials.read("a")
   end
 
+  COMMENTED = <<~YAML
+    # Production
+    database:
+      # rotated in June
+      password: old # keep me
+      user: app
+
+    # Third parties
+    pin: 0123
+    pem: |
+      line 1
+
+      line 2
+    # the end
+  YAML
+
+  def test_set_changes_one_line_and_keeps_comments
+    write_text(COMMENTED)
+
+    assert_equal 0, run_mcr("set", "database.password", stdin: "new\n").first
+    assert_equal COMMENTED.sub("old #", "new #"), stored_text
+  end
+
+  def test_set_adds_keys_next_to_their_group
+    write_text(COMMENTED)
+
+    assert_equal 0, run_mcr("set", "database.host", stdin: "db").first
+    assert_equal 0, run_mcr("set", "smtp.auth.token", stdin: "t").first
+    assert_equal COMMENTED.sub("  user: app\n", "  user: app\n  host: db\n").sub("# the end\n", "smtp:\n  auth:\n    token: t\n# the end\n"), stored_text
+  end
+
+  def test_set_round_trips_awkward_values
+    write_text(COMMENTED)
+    before = Maquina::Credentials.read_all(credentials_path: @credentials_path)
+    ["0123", "yes", "null", "~", "# no", "a: b", "it's \"q\"", " lead", "tab\t", "line 1\n\n  line 2\nend", "ñ€😀", "{x", "*a", "- b", "2026-01-31", "\\n"].each do |value|
+      %w[database.password pem pin new.key].each do |key|
+        status, stderr = run_mcr("set", key, stdin: value)
+        assert_equal 0, status, stderr
+        assert_equal value, credentials.fetch(key), key
+        assert_equal before["database"]["user"], credentials.fetch("database.user")
+        assert_includes stored_text, "# rotated in June"
+      end
+    end
+  end
+
+  def test_set_asks_for_the_value_in_a_terminal
+    write_credentials("a" => "1")
+    stderr = TTY.new
+
+    assert_equal 0, run_cli(["--file", @credentials_path, "set", "b"], stdin: TTY.new("s3cret\n"), stdout: TTY.new, stderr: stderr)
+    assert_equal "s3cret", credentials.fetch("b")
+    refute_includes stderr.string, "s3cret"
+  end
+
+  def test_set_refuses_bad_input_and_changes_nothing
+    write_text(COMMENTED)
+
+    [["database"], ["pin.x"], ["a..b"], ["a", "value"], []].each do |args|
+      assert_equal 1, run_mcr("set", *args, stdin: "x").first, args.inspect
+    end
+    assert_equal 1, run_mcr("set", "a", stdin: "").first
+    assert_equal COMMENTED, stored_text
+  end
+
+  def test_set_in_flow_layout_warns_that_comments_are_lost
+    write_text("# note\ndatabase: {user: app}\n")
+    status, stderr = run_mcr("set", "database.password", stdin: "x")
+
+    assert_equal 0, status
+    assert_match(/Comments in the file could not be kept/, stderr)
+    assert_equal({"database" => {"user" => "app", "password" => "x"}}, Maquina::Credentials.read_all(credentials_path: @credentials_path))
+  end
+
+  def test_set_creates_the_file
+    ENV["MAQUINA_MASTER_KEY"] = MASTER_KEY
+
+    assert_equal 0, run_mcr("set", "a.b", stdin: "1").first
+    assert_equal "1", credentials.fetch("a.b")
+  end
+
+  def test_delete_keeps_the_rest_and_removes_empty_groups
+    write_text(COMMENTED)
+
+    assert_equal 0, run_mcr("delete", "pem").first
+    assert_equal COMMENTED.sub("pem: |\n  line 1\n\n  line 2\n", ""), stored_text
+    assert_equal 0, run_mcr("delete", "database.password").first
+    assert_equal 0, run_mcr("delete", "database.user").first
+    assert_equal({"pin" => "0123"}, Maquina::Credentials.read_all(credentials_path: @credentials_path))
+    assert_equal 0, run_mcr("delete", "pin").first
+    assert_equal({}, Maquina::Credentials.read_all(credentials_path: @credentials_path))
+    assert_equal 1, run_mcr("delete", "pin").first
+  end
+
+  def test_delete_asks_first_in_a_terminal
+    write_credentials("db" => {"a" => "1", "b" => "2"})
+    stderr = TTY.new
+
+    assert_equal 1, run_cli(["--file", @credentials_path, "delete", "db"], stdin: TTY.new("\n"), stdout: TTY.new, stderr: stderr)
+    assert_match(/  db\.a\n  db\.b\n/, stderr.string)
+    assert_equal "1", credentials.fetch("db.a")
+  end
+
+  def test_list_prints_names_and_never_values
+    write_credentials("db" => {"user" => "v1", "deep" => {"x" => "v2"}}, "tags" => ["v3"], "empty" => nil)
+
+    assert_equal "db.user\ndb.deep.x\ntags\nempty\n", stdout_of("list")
+    assert_equal "db.deep.x\n", stdout_of("list", "db.deep")
+    assert_equal 1, run_mcr("list", "nope").first
+  end
+
+  def test_read_group_fails_and_list_value_is_yaml
+    write_credentials("db" => {"user" => "app"}, "tags" => ["a", "b"])
+    status, stderr = run_mcr("read", "db")
+
+    assert_equal 1, status
+    assert_match(/mcr list db/, stderr)
+    assert_equal "- a\n- b\n", stdout_of("read", "tags")
+  end
+
+  def test_write_and_edit_keep_comments
+    write_text(COMMENTED)
+
+    assert_equal 0, run_mcr("write", stdin: "database:\n  password: new\n  port: 05\n").first
+    assert_includes stored_text, "  password: new # keep me\n"
+    assert_equal "05", credentials.fetch("database.port")
+
+    editor = ->(path) { File.write(path, File.read(path).sub("0123", "0456 # ñ")) }
+    assert_equal 0, run_cli(["--file", @credentials_path, "edit"], editor: editor)
+    assert_includes stored_text, "pin: 0456 # ñ\n"
+  end
+
+  def test_edit_does_not_store_the_template
+    write_credentials({})
+    editor = ->(path) { File.write(path, "#{File.read(path)}# mine\na: 1\n") }
+
+    assert_equal 0, run_cli(["--file", @credentials_path, "edit"], editor: editor)
+    assert_equal "# mine\na: 1\n", stored_text
+  end
+
+  def test_decryption_error_names_file_and_key_source
+    write_credentials("a" => "1")
+    ENV["MAQUINA_MASTER_KEY"] = OTHER_MASTER_KEY
+    status, stderr = run_mcr("read", "a")
+
+    assert_equal 1, status
+    assert_includes stderr, @credentials_path
+    assert_includes stderr, "MAQUINA_MASTER_KEY"
+  end
+
+  def test_run_passes_credentials_as_variables
+    write_credentials("db" => {"user-name" => "app", "deep" => {"x" => "0123"}}, "1st" => "a", "none" => nil, "tags" => ["t"])
+    call, status, stderr = run_with("--", "cmd", "--file", "-v", "a b")
+
+    assert_equal 0, status
+    assert_equal [{"DB_USER_NAME" => "app", "DB_DEEP_X" => "0123", "_1ST" => "a", "NONE" => ""}, ["cmd", "cmd"], "--file", "-v", "a b"], call
+    assert_match(/Skipped tags/, stderr)
+    assert_equal({"USER_NAME" => "app", "DEEP_X" => "0123"}, run_with("db", "--", "cmd").first.first)
+  end
+
+  def test_run_does_not_start_the_command_when_something_is_wrong
+    write_credentials("a" => {"b" => "1"}, "a_b" => "2", "empty" => {})
+
+    [["--", "cmd"], ["nope", "--", "cmd"], ["a_b", "--", "cmd"], ["empty", "--", "cmd"], ["--"], ["a"], ["a", "b", "--", "cmd"]].each do |args|
+      call, status = run_with(*args)
+      assert_nil call, args.inspect
+      assert_equal 1, status, args.inspect
+    end
+
+    ENV["MAQUINA_MASTER_KEY"] = OTHER_MASTER_KEY
+    assert_nil run_with("a", "--", "cmd").first
+  end
+
+  def test_run_starts_a_real_process_without_a_shell
+    write_credentials("secret" => "it's $HOME")
+    mcr = [RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), File.expand_path("../exe/mcr", __dir__), "--file", @credentials_path, "run", "--"]
+
+    out, status = Open3.capture2(*mcr, RbConfig.ruby, "-e", "print ENV['SECRET'], ARGV.inspect; exit 7", "$X;", "*")
+    assert_equal "it's $HOME[\"$X;\", \"*\"]", out
+    assert_equal 7, status.exitstatus
+    assert_equal 127, Open3.capture3(*mcr, "no-such-command").last.exitstatus
+  end
+
+  def test_doctor_is_happy_and_never_prints_secrets
+    write_credentials("a" => "s3cret", "b" => {"c" => "x"})
+    status, stdout = doctor
+
+    assert_equal 0, status, stdout
+    assert_match(/opens the file \(2 credentials\)/, stdout)
+    refute_includes stdout, "s3cret"
+    refute_includes stdout, MASTER_KEY
+  end
+
+  def test_doctor_reports_key_problems
+    write_credentials("a" => "1")
+    ENV["MAQUINA_MASTER_KEY"] = OTHER_MASTER_KEY
+    assert_match(/✗ The key does not open the file/, doctor.last)
+
+    @keychain = {key: MASTER_KEY}
+    assert_match(/but the one in the macOS Keychain does/, doctor.last)
+
+    ENV.delete("MAQUINA_MASTER_KEY")
+    assert_equal 0, doctor.first
+
+    @keychain = {}
+    File.write(profile, "export MAQUINA_MASTER_KEY=#{MASTER_KEY}\n", perm: 0o644)
+    status, stdout = doctor
+    assert_equal 1, status
+    assert_match(/Run: source ~\/\.zprofile/, stdout)
+    assert_match(/chmod 600 ~\/\.zprofile/, stdout)
+  end
+
+  def test_doctor_reports_missing_file
+    ENV["MAQUINA_MASTER_KEY"] = MASTER_KEY
+    status, stdout = doctor
+
+    assert_equal 1, status
+    assert_match(/✗ Credentials file not found/, stdout)
+  end
+
+  def test_doctor_checks_the_bundle_of_projects_that_use_kamal
+    write_credentials("a" => "1")
+    lock = File.join(@tmpdir, "Gemfile.lock")
+    File.write(lock, "GEM\n  specs:\n    rake (13.0)\n")
+    assert_equal 0, doctor.first
+
+    FileUtils.mkdir_p(File.join(@tmpdir, ".kamal"))
+    File.write(File.join(@tmpdir, ".kamal/secrets"), "A=$(mcr read a)\n")
+    status, stdout = doctor
+    assert_equal 1, status
+    assert_match(/bin\/kamal gets blank secrets/, stdout)
+
+    File.write(lock, "GEM\n  specs:\n    maquina_credentials (0.2.0)\n")
+    assert_equal 0, doctor.first
+    ENV.delete("MAQUINA_MASTER_KEY")
+    @keychain = {key: MASTER_KEY}
+    assert_match(/0\.2\.0, which cannot read the macOS Keychain/, doctor.last)
+  end
+
   def test_setup_requires_a_terminal
     ENV.delete("MAQUINA_MASTER_KEY")
     assert_equal 1, run_cli(["setup"])
@@ -774,6 +1013,42 @@ class TestMaquinaCredentials < Minitest::Test
 
   def on_macos(value)
     redefine_without_warning(Maquina::Credentials, :macos?) { value }
+  end
+
+  def run_with(*args)
+    call = nil
+    executor = lambda do |*received|
+      call = received
+      0
+    end
+    stderr = StringIO.new
+    status = Maquina::Credentials::CLI.start(["--file", @credentials_path, "run", *args], stdin: StringIO.new, stdout: StringIO.new, stderr: stderr, executor: executor)
+    [call, status, stderr.string]
+  end
+
+  def doctor
+    stdout = StringIO.new
+    [Dir.chdir(@tmpdir) { run_cli(["doctor"], stdout: stdout) }, stdout.string]
+  end
+
+  def run_mcr(*args, stdin: "")
+    stderr = StringIO.new
+    [run_cli(["--file", @credentials_path, *args], stdin: StringIO.new(stdin), stderr: stderr), stderr.string]
+  end
+
+  def stdout_of(*args)
+    stdout = StringIO.new
+    assert_equal 0, run_cli(["--file", @credentials_path, *args], stdout: stdout)
+    stdout.string
+  end
+
+  def write_text(text)
+    ENV["MAQUINA_MASTER_KEY"] = MASTER_KEY
+    Maquina::Credentials.write_text(text, credentials_path: @credentials_path)
+  end
+
+  def stored_text
+    Maquina::Credentials.load_document(credentials_path: @credentials_path).text
   end
 
   def run_rotate(paths, answers)

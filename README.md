@@ -97,6 +97,44 @@ DB_PASSWORD=$(mcr read database.password)
 export DB_PASSWORD
 ```
 
+Save one value. `mcr` asks for it without showing it, so it stays out of your
+shell history:
+
+```sh
+mcr set database.password
+mcr set tls.private_key < key.pem   # or take it from a file
+```
+
+See which keys exist, without their values, and remove one:
+
+```sh
+mcr list
+mcr list database
+mcr delete database.password
+```
+
+Start a command with the credentials as environment variables. Nothing is written
+to disk, and the command does not start if the credentials cannot be read:
+
+```sh
+mcr run -- bin/rails server        # database.password is DATABASE_PASSWORD
+mcr run database -- bin/migrate    # only that group: PASSWORD, USER, ...
+mcr run -- sh -c 'psql "$DATABASE_URL"'
+```
+
+They replace variables with the same name. The command also keeps the rest of
+your environment, including `MAQUINA_MASTER_KEY` if you export it.
+
+Find out why something does not work:
+
+```sh
+mcr doctor
+```
+
+It shows which file and key are used, whether the key opens the file, and whether
+`mcr` works in the project's bundle. It never prints keys or values, and exits
+with status 1 when it finds a problem.
+
 Write credentials from piped YAML. `write` **merges** into the existing file,
 so you can add or update keys without resending the whole document:
 
@@ -119,6 +157,10 @@ Use a specific encrypted file:
 ```sh
 mcr --file /path/to/credentials.yml.enc read database.password
 ```
+
+Comments and layout are kept when you change a file with `edit`, `set`, `delete`
+or `write`. A key whose name contains a dot cannot be reached with `read`, `set`
+or `delete`, because the dot means nesting; use `mcr edit` for those.
 
 Values are kept exactly as you type them: `0123`, `1.10`, `yes` and `2026-01-31`
 need no quotes.

@@ -4,6 +4,7 @@ require "fileutils"
 require "openssl"
 require "securerandom"
 require "yaml"
+require_relative "credentials/document"
 require_relative "credentials/keychain"
 
 module Maquina
@@ -23,12 +24,39 @@ module Maquina
     YAML_NULLS = ["", "~", "null", "Null", "NULL"].freeze
 
     def self.write(hash, credentials_path: nil)
+      write_text(dump(hash), credentials_path: credentials_path)
+    end
+
+    # Encrypts YAML text as it is, comments included.
+    def self.write_text(text, credentials_path: nil)
       credentials_path = resolve_credentials_path(credentials_path)
-      payload = dump(hash)
-      encrypted = encrypt(payload, master_key)
+      encrypted = encrypt(text, master_key)
 
       FileUtils.mkdir_p(File.dirname(credentials_path))
       atomic_write(credentials_path, encrypted, mode: 0o600)
+    end
+
+    # Yields the Document of a credentials file, saves the changes made to it,
+    # and returns it.
+    def self.update(credentials_path: nil)
+      credentials_path = resolve_credentials_path(credentials_path)
+      document = load_document(credentials_path: credentials_path)
+      yield document
+      write_text(document.text, credentials_path: credentials_path)
+      document
+    end
+
+    # An empty Document when the file does not exist.
+    def self.load_document(credentials_path: nil)
+      credentials_path = resolve_credentials_path(credentials_path)
+      return Document.new unless File.exist?(credentials_path)
+
+      text = decrypt(File.read(credentials_path), master_key)
+      begin
+        Document.new(text)
+      rescue Psych::Exception, ArgumentError
+        raise DecryptionFailed
+      end
     end
 
     def self.atomic_write(path, content, mode:)
@@ -41,22 +69,22 @@ module Maquina
     end
 
     def self.merge(hash, credentials_path: nil)
-      credentials_path = resolve_credentials_path(credentials_path)
-      existing = read_all(credentials_path: credentials_path)
-      write(deep_merge(existing, deep_stringify(hash)), credentials_path: credentials_path)
+      update(credentials_path: credentials_path) { |document| document.merge(deep_stringify(hash)) }
     end
 
     def self.read_all(credentials_path: nil)
-      credentials_path = resolve_credentials_path(credentials_path)
-      return {} unless File.exist?(credentials_path)
+      load_document(credentials_path: credentials_path).data
+    end
 
-      decrypted = decrypt(File.read(credentials_path), master_key)
-      loaded = parse_yaml(decrypted)
-      raise DecryptionFailed unless loaded.is_a?(Hash)
+    # The value at a dot-separated path; raises KeyMissing when it is not there.
+    def self.value_at(hash, path)
+      raise KeyMissing, "No key given" if path.nil? || path.empty?
 
-      deep_stringify(loaded)
-    rescue Psych::Exception
-      raise DecryptionFailed
+      path.split(".").reduce(hash) do |current, key|
+        raise KeyMissing, "No value for #{path}" unless current.is_a?(Hash) && current.key?(key)
+
+        current[key]
+      end
     end
 
     # Loads YAML keeping every value as it was typed: 0123, 1.10, yes and
@@ -75,6 +103,15 @@ module Maquina
       YAML.safe_load(stream.to_yaml, permitted_classes: [])
     end
 
+    # Every value with its path: {"a" => {"b" => "1"}} is [[["a", "b"], "1"]].
+    # Lists count as one value; empty groups have none.
+    def self.leaves(hash, prefix = [])
+      hash.flat_map do |key, value|
+        path = prefix + [key]
+        value.is_a?(Hash) ? leaves(value, path) : [[path, value]]
+      end
+    end
+
     # Refuses values that read_all could not load back, so a write can never
     # leave an unreadable file behind.
     def self.dump(hash)
@@ -84,7 +121,6 @@ module Maquina
     rescue Psych::DisallowedClass => error
       raise ArgumentError, "Unsupported credential value (#{error.message}); convert it to a string first"
     end
-    private_class_method :dump
 
     def self.encrypt(payload, raw_key)
       cipher = OpenSSL::Cipher.new(CIPHER)
@@ -178,16 +214,6 @@ module Maquina
       nil
     end
 
-    def self.deep_merge(base, override)
-      base.merge(override) do |_key, base_value, override_value|
-        if base_value.is_a?(Hash) && override_value.is_a?(Hash)
-          deep_merge(base_value, override_value)
-        else
-          override_value
-        end
-      end
-    end
-
     def self.deep_stringify(obj)
       case obj
       when Hash
@@ -216,15 +242,7 @@ module Maquina
     # Like read, but raises KeyMissing when the path does not exist. A key that
     # exists with an empty value still returns "".
     def fetch(path)
-      raise KeyMissing, "No key given" if path.nil? || path.empty?
-
-      value = path.split(".").reduce(credentials) do |current, key|
-        raise KeyMissing, "No value for #{path}" unless current.is_a?(Hash) && current.key?(key)
-
-        current[key]
-      end
-
-      value.to_s
+      self.class.value_at(credentials, path).to_s
     end
 
     private
